@@ -11,6 +11,10 @@ M5 dual-signed released.
 
 ---
 
+## Unreleased
+
+- `CHUNK_MAX` in `file_read.pdx` is private (`stdin_source.pdx` owns it), so strict binding links one definition (paideia-os#2740).
+
 ## v1.2.1-A — 2026-09-13 (Wave L batch: #26 / #27 / #29 / #30 / #31)
 
 Five-issue cohort landing R90-XREPO cap-manifest reconciliation,

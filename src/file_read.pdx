@@ -106,7 +106,7 @@ module FileRead = structure {
 
   // Max chunk size the streaming path emits per file_read_chunk
   // call. 64 KiB per r49-r50-plan.md §5.5 M2-003.
-  pub let CHUNK_MAX : u64 = 65536
+  let CHUNK_MAX : u64 = 65536
 
   // Seed-table capacity. Matches CatDispatch::POS_MAX = 8 (max
   // positional file arguments per invocation). R42 deletes the
