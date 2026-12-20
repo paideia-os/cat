@@ -320,7 +320,7 @@ src/pipe_emit.pdx          # PipeEmit: sys_semantic_send emission (#29)
 tests/                     # correctness modules (see tests/README.md)
 tools/build.sh             # assembles every src/ and tests/ .pdx
 STATUS.md                  # milestone + issue rollup
-CHANGELOG.md               # release history (v1.2.1-A)
+CHANGELOG.md               # release history (v1.2.2)
 MIRROR.md                  # package staging-push manifest
 ```
 

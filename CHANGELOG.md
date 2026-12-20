@@ -11,7 +11,10 @@ M5 dual-signed released.
 
 ---
 
-## Unreleased
+## 1.2.2 — 2026-12-20
+
+- `CHUNK_MAX` is a private copy in `file_read` (strict binding, paideia-os#2740).
+- Version strings drop the `-A` suffix; tag `v1.2.2`.
 
 - `CHUNK_MAX` in `file_read.pdx` is private (`stdin_source.pdx` owns it), so strict binding links one definition (paideia-os#2740).
 

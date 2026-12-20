@@ -268,8 +268,8 @@ module Entry = structure {
   // prefix-only; the "-A" segment is informational. v1.1.1-A adds
   // the ENH-003 stderr diagnostic layer on top of v1.1.0-A.
   // ============================================================================
-  pub let entry_version_msg : [u8; 26] = "cat (paideia-os) 1.2.1-A\n\0"
-  pub let entry_version_msg_len : u64 = 25
+  pub let entry_version_msg : [u8; 24] = "cat (paideia-os) 1.2.2\n\0"
+  pub let entry_version_msg_len : u64 = 23
 
   // ============================================================================
   // entry_strlen_nul(ptr) -> len
@@ -483,7 +483,7 @@ module Entry = structure {
         // Exact match: sys_write(1, entry_version_msg, 25). SC+ ID 1.
         mov rdi, 1;
         lea rsi, [rip + entry_version_msg];
-        mov rdx, 25;
+        mov rdx, 23;
         mov rax, 1;
         syscall;
 
