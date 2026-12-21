@@ -145,11 +145,6 @@
 
 module PipeEmit = structure {
 
-  // -- Syscall id -------------------------------------------------------
-  // R107-M0-001 (paideia-os #2350). Mirrors cp/src/pipe.pdx and
-  // src/kernel/core/syscall/handlers/sys_semantic_send.pdx.
-  pub let SYSCALL_SEMANTIC_SEND : u64 = 115
-
   // -- Record shape constants --------------------------------------------
   pub let CAT_PIPE_RECORD_LEN : u64 = 128
   pub let CAT_PIPE_VERSION    : u64 = 1
@@ -202,7 +197,7 @@ module PipeEmit = structure {
     fn (bytes_written: u64) (schema_id: u64) (path_ptr: u64) -> unsafe {
       effects: {mem, sysreg},
       capabilities: {},
-      justification: "cat.v1.1-B (cat#29) pipe_emit_send. (1) Stash path_ptr (rdx) into r8 before it is consumed as the pass-1 hash cursor -- needed again for pass 2. (2) Marshal version_op = CAT_PIPE_VERSION | (CAT_PIPE_OP_RUN << 32) into +0 via mov+shl+or (no native 32-bit store exists in this toolchain; see module header). (3) Store bytes_written (rdi) @+8 and schema_id (rsi) @+16 verbatim -- both already full 64-bit values, no packing needed. (4) Pass-1 djb2 hash (seed 5381) over path_ptr's NUL-terminated bytes into rax using the `mov r9,rax; shl rax,5; add rax,r9; add rax,rcx` shift-add identity for hash*33+c (dodges the 2-op imul restriction entirely -- no multiply anywhere in this file), byte-loaded via `xor rcx,rcx; mov_b rcx,[rdx]` per #1248, terminating on a NUL byte (cmp rcx,0; je); store result @+24 (path_hash_lo). (5) Pass-2: reload the cursor from r8 (the saved original path_ptr), reseed rax=17, repeat the identical loop shape, store @+32 (path_hash_hi) -- an independent digest, not a derivation of pass 1. (6) rdtsc -> rax=low32/rdx=high32; `shl rdx,32; or rax,rdx` reconstructs the 64-bit tick counter (same idiom as cp's pipe.pdx, itself sourced from src/kernel/core/fs/pdxfs_lite/uuid.pdx); store @+40 (timestamp_ticks). (7) Zero the 10-qword reserved region @+48..+120 via ten explicit `mov [r11+N], rax` stores (rax already 0 is NOT assumed -- rax holds tsc_ticks at this point, so an explicit `xor rax,rax` precedes the zeroing block). (8) sys_semantic_send(CAT_PIPE_SCHEMA_TAG, &pipe_emit_record_buf, 128): rdi=schema tag via movabs (> 0x7FFFFFFF), rsi=lea of the buffer, rdx=128, rax=115 (SYSCALL_SEMANTIC_SEND), syscall. Return value verbatim; caller (src/entry.pdx's entry_done) discards it -- both failure classes (-EFAULT bad record_ptr, -EINVAL out-of-range len) would be marshalling bugs in this file, not per-run conditions the caller can act on, matching cp's pipe.pdx precedent verbatim. True leaf: only rax/rcx/rdx/rdi/rsi/r8/r9/r11 touched, no callee-save clobbered, no push/pop, no CALL instructions -- entry alignment is immaterial (SYSCALL is stack-invariant). Encoder discipline: no test rN,rN; no and rN,imm64 on r8-r15; no 2-op imul (no imul at all); no neg; byte loads via xor+mov_b (#1248); every cmp immediate is 0 (zero-checks only) except none exceed 0x7FFFFFFF regardless. Labels prefixed pipe_emit_ per the reserved-label discipline.",
+      justification: "One best-effort CatPipeRecord@0.1 per invocation. A send can fail only on a record this file marshalled wrong, not on a run condition, so the caller ignores the result.",
       block: {
         // ---- (1) save path_ptr for the second hash pass ----------------
         mov r8, rdx;
@@ -282,7 +277,7 @@ module PipeEmit = structure {
         mov rdi, 0x4361745069706501;       // CAT_PIPE_SCHEMA_TAG (movabs)
         lea rsi, [rip + pipe_emit_record_buf];
         mov rdx, 128;                      // CAT_PIPE_RECORD_LEN
-        mov rax, 115;                      // SYSCALL_SEMANTIC_SEND
+        mov rax, SYS_SEMANTIC_SEND;        // KernelIface
         syscall;
 
         ret

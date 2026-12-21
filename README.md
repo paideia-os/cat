@@ -320,7 +320,7 @@ src/pipe_emit.pdx          # PipeEmit: sys_semantic_send emission (#29)
 tests/                     # correctness modules (see tests/README.md)
 tools/build.sh             # assembles every src/ and tests/ .pdx
 STATUS.md                  # milestone + issue rollup
-CHANGELOG.md               # release history (v1.2.2)
+CHANGELOG.md               # release history (v1.3.0)
 MIRROR.md                  # package staging-push manifest
 ```
 
@@ -329,7 +329,9 @@ links the `src/` objects (ENH-001, #17) via `src/cat.ld` into
 `build-out/cat.elf`, using the `_start` entry point in `src/entry.pdx`
 (`tests/*.pdx` are fixtures and are deliberately excluded from the link).
 It resolves paideia-as from `$PAIDEIA_AS`, a sibling `paideia-os` checkout,
-or `$PATH`, and requires version 0.21.0 or newer. Every source and test
+or `$PATH`, and requires version 0.21.0 or newer. It links paideia-os's
+generated `KernelIface` module, found from `$PAIDEIA_KERNEL_IFACE`, the
+paideia-os checkout holding this one, or a sibling one. Every source and test
 file observes the
 paideia-as conformance rules recorded in `design/architecture.md` §5:
 PascalCase module basename, no `test` mnemonic, `cmp`-immediate-32 only,

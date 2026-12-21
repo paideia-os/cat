@@ -11,6 +11,11 @@ M5 dual-signed released.
 
 ---
 
+## 1.3.0 — 2026-12-20
+
+- `pipe_emit` names `SYS_SEMANTIC_SEND` from paideia-os's `KernelIface`; its own copy is gone (paideia-os#2814).
+- `tools/build.sh` compiles `KernelIface` from `$PAIDEIA_KERNEL_IFACE` or a paideia-os checkout and links with `--gc-sections`.
+
 ## 1.2.2 — 2026-12-20
 
 - `CHUNK_MAX` is a private copy in `file_read` (strict binding, paideia-os#2740).
