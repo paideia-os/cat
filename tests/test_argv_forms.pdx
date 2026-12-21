@@ -1,0 +1,674 @@
+// cat_main on each argv form /bin/cat takes: no operand (stdin), a null argv, operands in order, a missing operand
+// among others, and --version; plus a read error, short writes and a failed write. Stand-ins replace the four file
+// syscalls and the pipe record. Each case returns 0 or a check number.
+// host-test: wrap cat_sys_open cat_sys_read cat_sys_write cat_sys_close cat_sys_yield pipe_emit_send
+
+module TestArgvForms = structure {
+
+  pub let TAF_PROG    : [u8; 4]  = "cat\0"
+  pub let TAF_A       : [u8; 2]  = "a\0"
+  pub let TAF_B       : [u8; 2]  = "b\0"
+  pub let TAF_BAD     : [u8; 4]  = "bad\0"                // opens, then every read fails
+  pub let TAF_GONE    : [u8; 5]  = "gone\0"               // does not open
+  pub let TAF_VERSION : [u8; 10] = "--version\0"
+  pub let TAF_A_BODY  : [u8; 7]  = "alpha\n\0"
+  pub let TAF_B_BODY  : [u8; 6]  = "beta\n\0"
+  pub let TAF_IN_BODY : [u8; 7]  = "piped\n\0"
+  pub let TAF_EMPTY   : [u8; 1]  = "\0"
+  pub let TAF_WANT_AB : [u8; 12] = "alpha\nbeta\n\0"
+  pub let TAF_WANT_GONE : [u8; 38] = "cat: gone: No such file or directory\n\0"
+  pub let TAF_WANT_BAD  : [u8; 21] = "cat: bad: I/O error\n\0"
+
+  pub let mut _taf_argv       : [u64; 5] = uninit @align(8)
+  pub let mut _taf_pos        : [u64; 8] = uninit @align(8)   // read offset per fd
+  pub let mut _taf_out        : [u8; 256] = uninit @align(8)  // what reached fd 1
+  pub let mut _taf_out_len    : u64 = uninit @align(8)
+  pub let mut _taf_err        : [u8; 256] = uninit @align(8)  // what reached fd 2
+  pub let mut _taf_err_len    : u64 = uninit @align(8)
+  pub let mut _taf_opens      : u64 = uninit @align(8)
+  pub let mut _taf_closes     : u64 = uninit @align(8)
+  pub let mut _taf_short      : u64 = uninit @align(8)   // most bytes one write takes; 0: all
+  pub let mut _taf_fail_write : u64 = uninit @align(8)   // nonzero: writes to fd 1 fail with EPIPE
+  pub let mut _taf_stall      : u64 = uninit @align(8)   // writes to fd 1 that take nothing before one is taken
+  pub let mut _taf_yields     : u64 = uninit @align(8)
+  pub let mut _taf_records    : u64 = uninit @align(8)
+  pub let mut _taf_rec_bytes  : u64 = uninit @align(8)
+  pub let mut _taf_rec_path   : u64 = uninit @align(8)
+
+  // a, b and bad open as fds 3, 4 and 5; anything else is ENOENT.
+  pub let __wrap_cat_sys_open : (u64) -> u64 !{mem} @{} =
+    fn (path: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Counts every open and rewinds the fd it hands out. rbx=path, r12=candidate fd.",
+      block: {
+        push rbx;
+        push r12;
+        sub rsp, 8;
+        mov rbx, rdi;
+        mov rax, [rip + _taf_opens];
+        add rax, 1;
+        mov [rip + _taf_opens], rax;
+        mov r12, 3;
+        mov rdi, rbx;
+        lea rsi, [rip + TAF_A];
+        call entry_streq;
+        cmp rax, 0;
+        jne taf_op_found;
+        mov r12, 4;
+        mov rdi, rbx;
+        lea rsi, [rip + TAF_B];
+        call entry_streq;
+        cmp rax, 0;
+        jne taf_op_found;
+        mov r12, 5;
+        mov rdi, rbx;
+        lea rsi, [rip + TAF_BAD];
+        call entry_streq;
+        cmp rax, 0;
+        jne taf_op_found;
+        mov rax, 0xFFFFFFFFFFFFFFFE;              // -ENOENT
+        jmp taf_op_out;
+      taf_op_found:
+        lea rcx, [rip + _taf_pos];
+        xor rax, rax;
+        mov [rcx + r12*8], rax;
+        mov rax, r12;
+      taf_op_out:
+        add rsp, 8;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  pub let __wrap_cat_sys_read : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (fd: u64) (buf: u64) (len: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "At most four bytes a call, so each copy takes several reads; fd 0 is stdin, fd 5 fails with EIO.",
+      block: {
+        mov rax, 0xFFFFFFFFFFFFFFFB;              // -EIO
+        cmp rdi, 5;
+        je taf_rd_out;
+        lea r8, [rip + TAF_IN_BODY];
+        cmp rdi, 0;
+        je taf_rd_body;
+        lea r8, [rip + TAF_A_BODY];
+        cmp rdi, 3;
+        je taf_rd_body;
+        lea r8, [rip + TAF_B_BODY];
+        cmp rdi, 4;
+        je taf_rd_body;
+        mov rax, 0xFFFFFFFFFFFFFFF7;              // -EBADF
+        jmp taf_rd_out;
+      taf_rd_body:
+        lea r9, [rip + _taf_pos];
+        mov rcx, [r9 + rdi*8];
+        cmp rdx, 4;
+        jbe taf_rd_cap_ok;
+        mov rdx, 4;
+      taf_rd_cap_ok:
+        xor rax, rax;
+      taf_rd_head:
+        cmp rax, rdx;
+        jae taf_rd_done;
+        xor r10, r10;
+        mov_b r10, [r8 + rcx*1];
+        cmp r10, 0;
+        je taf_rd_done;
+        mov_b [rsi + rax*1], r10;
+        add rax, 1;
+        add rcx, 1;
+        jmp taf_rd_head;
+      taf_rd_done:
+        mov [r9 + rdi*8], rcx;
+      taf_rd_out:
+        ret
+      }
+    }
+
+  pub let __wrap_cat_sys_write : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (fd: u64) (buf: u64) (len: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Appends to the fd's capture, taking at most _taf_short bytes when it is set; EPIPE on fd 1 when armed.",
+      block: {
+        mov rax, 0xFFFFFFFFFFFFFFE0;              // -EPIPE
+        mov rcx, [rip + _taf_fail_write];
+        cmp rcx, 0;
+        je taf_wr_take;
+        cmp rdi, 1;
+        je taf_wr_out;
+      taf_wr_take:
+        mov rcx, [rip + _taf_stall];
+        cmp rcx, 0;
+        je taf_wr_no_stall;
+        cmp rdi, 1;
+        jne taf_wr_no_stall;
+        sub rcx, 1;
+        mov [rip + _taf_stall], rcx;
+        xor rax, rax;
+        jmp taf_wr_out;
+      taf_wr_no_stall:
+        mov rcx, [rip + _taf_short];
+        cmp rcx, 0;
+        je taf_wr_len_ok;
+        cmp rdx, rcx;
+        jbe taf_wr_len_ok;
+        mov rdx, rcx;
+      taf_wr_len_ok:
+        lea r8, [rip + _taf_out];
+        lea r9, [rip + _taf_out_len];
+        cmp rdi, 1;
+        je taf_wr_sink;
+        lea r8, [rip + _taf_err];
+        lea r9, [rip + _taf_err_len];
+        cmp rdi, 2;
+        je taf_wr_sink;
+        mov rax, 0xFFFFFFFFFFFFFFF7;              // -EBADF
+        jmp taf_wr_out;
+      taf_wr_sink:
+        mov r10, [r9];
+        mov rax, r10;
+        add rax, rdx;
+        cmp rax, 256;
+        jbe taf_wr_fits;
+        mov rax, 0xFFFFFFFFFFFFFFE4;              // -ENOSPC
+        jmp taf_wr_out;
+      taf_wr_fits:
+        mov rdi, r8;
+        add rdi, r10;
+        xor rcx, rcx;
+      taf_wr_head:
+        cmp rcx, rdx;
+        jae taf_wr_done;
+        xor rax, rax;
+        mov_b rax, [rsi + rcx*1];
+        mov_b [rdi + rcx*1], rax;
+        add rcx, 1;
+        jmp taf_wr_head;
+      taf_wr_done:
+        add r10, rdx;
+        mov [r9], r10;
+        mov rax, rdx;
+      taf_wr_out:
+        ret
+      }
+    }
+
+  pub let __wrap_cat_sys_yield : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Counts the yields.",
+      block: {
+        mov rax, [rip + _taf_yields];
+        add rax, 1;
+        mov [rip + _taf_yields], rax;
+        xor rax, rax;
+        ret
+      }
+    }
+
+  pub let __wrap_cat_sys_close : (u64) -> u64 !{mem} @{} =
+    fn (fd: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Counts the closes.",
+      block: {
+        mov rax, [rip + _taf_closes];
+        add rax, 1;
+        mov [rip + _taf_closes], rax;
+        xor rax, rax;
+        ret
+      }
+    }
+
+  pub let __wrap_pipe_emit_send : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (bytes: u64) (schema_id: u64) (path: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Keeps the record's byte count and path.",
+      block: {
+        mov [rip + _taf_rec_bytes], rdi;
+        mov [rip + _taf_rec_path], rdx;
+        mov rax, [rip + _taf_records];
+        add rax, 1;
+        mov [rip + _taf_records], rax;
+        xor rax, rax;
+        ret
+      }
+    }
+
+  pub let taf_reset : () -> () !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Every case starts from empty captures, rewound fds and no armed failure.",
+      block: {
+        xor rax, rax;
+        mov [rip + _taf_out_len], rax;
+        mov [rip + _taf_err_len], rax;
+        mov [rip + _taf_opens], rax;
+        mov [rip + _taf_closes], rax;
+        mov [rip + _taf_short], rax;
+        mov [rip + _taf_fail_write], rax;
+        mov [rip + _taf_stall], rax;
+        mov [rip + _taf_yields], rax;
+        mov [rip + _taf_records], rax;
+        mov [rip + _taf_rec_bytes], rax;
+        mov [rip + _taf_rec_path], rax;
+        lea rcx, [rip + _taf_pos];
+        mov [rcx + 0], rax;
+        mov [rcx + 8], rax;
+        mov [rcx + 16], rax;
+        mov [rcx + 24], rax;
+        mov [rcx + 32], rax;
+        mov [rcx + 40], rax;
+        mov [rcx + 48], rax;
+        mov [rcx + 56], rax;
+        ret
+      }
+    }
+
+  // taf_run(argc, a1, a2, a3) -> cat_main(argc, ["cat", a1, a2, a3, null]).
+  pub let taf_run : (u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (argc: u64) (a1: u64) (a2: u64) (a3: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "argc decides how much of the array cat_main sees.",
+      block: {
+        sub rsp, 8;
+        lea r8, [rip + _taf_argv];
+        lea rax, [rip + TAF_PROG];
+        mov [r8 + 0], rax;
+        mov [r8 + 8], rsi;
+        mov [r8 + 16], rdx;
+        mov [r8 + 24], rcx;
+        xor rax, rax;
+        mov [r8 + 32], rax;
+        mov rsi, r8;
+        call cat_main;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  // taf_same(buf, len, want) -> 0 when buf[0, len) is exactly the NUL-terminated want, else 1.
+  pub let taf_same : (u64, u64, u64) -> u64 !{mem} @{} =
+    fn (buf: u64) (len: u64) (want: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A want shorter or longer than len differs.",
+      block: {
+        xor rcx, rcx;
+      taf_same_head:
+        xor rax, rax;
+        mov_b rax, [rdx + rcx*1];
+        cmp rcx, rsi;
+        jae taf_same_end;
+        cmp rax, 0;
+        je taf_same_differ;
+        xor r8, r8;
+        mov_b r8, [rdi + rcx*1];
+        cmp rax, r8;
+        jne taf_same_differ;
+        add rcx, 1;
+        jmp taf_same_head;
+      taf_same_end:
+        cmp rax, 0;
+        jne taf_same_differ;
+        xor rax, rax;
+        jmp taf_same_out;
+      taf_same_differ:
+        mov rax, 1;
+      taf_same_out:
+        ret
+      }
+    }
+
+  // taf_check(status, want_status, want_out, want_err) -> 0; 1 for the status, 2 for fd 1, 3 for fd 2.
+  pub let taf_check : (u64, u64, u64, u64) -> u64 !{mem} @{} =
+    fn (status: u64) (want_status: u64) (want_out: u64) (want_err: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "r12=want_out, r13=want_err across the compares.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov r12, rdx;
+        mov r13, rcx;
+        mov rbx, 1;
+        cmp rdi, rsi;
+        jne taf_check_out;
+        lea rdi, [rip + _taf_out];
+        mov rsi, [rip + _taf_out_len];
+        mov rdx, r12;
+        call taf_same;
+        mov rbx, 2;
+        cmp rax, 0;
+        jne taf_check_out;
+        lea rdi, [rip + _taf_err];
+        mov rsi, [rip + _taf_err_len];
+        mov rdx, r13;
+        call taf_same;
+        mov rbx, 3;
+        cmp rax, 0;
+        jne taf_check_out;
+        xor rbx, rbx;
+      taf_check_out:
+        mov rax, rbx;
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  pub let argv_case_no_operand_reads_stdin : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "argv[0] alone copies stdin, and the record names <stdin>.",
+      block: {
+        sub rsp, 8;
+        call taf_reset;
+        mov rdi, 1;
+        xor rsi, rsi;
+        xor rdx, rdx;
+        xor rcx, rcx;
+        call taf_run;
+        mov rdi, rax;
+        xor rsi, rsi;
+        lea rdx, [rip + TAF_IN_BODY];
+        lea rcx, [rip + TAF_EMPTY];
+        call taf_check;
+        cmp rax, 0;
+        jne taf_stdin_out;
+        mov rax, 4;
+        mov rcx, [rip + _taf_rec_path];
+        lea rdx, [rip + cat_stdin_path];
+        cmp rcx, rdx;
+        jne taf_stdin_out;
+        mov rax, 5;
+        mov rcx, [rip + _taf_opens];
+        cmp rcx, 0;
+        jne taf_stdin_out;
+        xor rax, rax;
+      taf_stdin_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let argv_case_null_argv_reads_stdin : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A null argv is read as no operand whatever argc says, and is never dereferenced.",
+      block: {
+        sub rsp, 8;
+        call taf_reset;
+        mov rdi, 3;
+        xor rsi, rsi;
+        call cat_main;
+        mov rdi, rax;
+        xor rsi, rsi;
+        lea rdx, [rip + TAF_IN_BODY];
+        lea rcx, [rip + TAF_EMPTY];
+        call taf_check;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let argv_case_operands_in_order : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Each operand is copied whole and in argv order, its fd closed; the record counts every byte and names the last operand.",
+      block: {
+        sub rsp, 8;
+        call taf_reset;
+        mov rdi, 3;
+        lea rsi, [rip + TAF_A];
+        lea rdx, [rip + TAF_B];
+        xor rcx, rcx;
+        call taf_run;
+        mov rdi, rax;
+        xor rsi, rsi;
+        lea rdx, [rip + TAF_WANT_AB];
+        lea rcx, [rip + TAF_EMPTY];
+        call taf_check;
+        cmp rax, 0;
+        jne taf_order_out;
+        mov rax, 4;
+        mov rcx, [rip + _taf_closes];
+        cmp rcx, 2;
+        jne taf_order_out;
+        mov rax, 5;
+        mov rcx, [rip + _taf_rec_bytes];
+        cmp rcx, 11;                              // "alpha\nbeta\n"
+        jne taf_order_out;
+        mov rax, 6;
+        mov rcx, [rip + _taf_rec_path];
+        lea rdx, [rip + TAF_B];
+        cmp rcx, rdx;
+        jne taf_order_out;
+        xor rax, rax;
+      taf_order_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let argv_case_missing_operand_continues : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "An operand that does not open is reported on fd 2 and the next still runs; the status is 1.",
+      block: {
+        sub rsp, 8;
+        call taf_reset;
+        mov rdi, 4;
+        lea rsi, [rip + TAF_A];
+        lea rdx, [rip + TAF_GONE];
+        lea rcx, [rip + TAF_B];
+        call taf_run;
+        mov rdi, rax;
+        mov rsi, 1;
+        lea rdx, [rip + TAF_WANT_AB];
+        lea rcx, [rip + TAF_WANT_GONE];
+        call taf_check;
+        cmp rax, 0;
+        jne taf_gone_out;
+        mov rax, 4;
+        mov rcx, [rip + _taf_closes];
+        cmp rcx, 2;
+        jne taf_gone_out;
+        xor rax, rax;
+      taf_gone_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let argv_case_read_error_continues : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A failed read is reported against its operand, whose fd is still closed, and the next operand runs.",
+      block: {
+        sub rsp, 8;
+        call taf_reset;
+        mov rdi, 3;
+        lea rsi, [rip + TAF_BAD];
+        lea rdx, [rip + TAF_A];
+        xor rcx, rcx;
+        call taf_run;
+        mov rdi, rax;
+        mov rsi, 1;
+        lea rdx, [rip + TAF_A_BODY];
+        lea rcx, [rip + TAF_WANT_BAD];
+        call taf_check;
+        cmp rax, 0;
+        jne taf_bad_out;
+        mov rax, 4;
+        mov rcx, [rip + _taf_closes];
+        cmp rcx, 2;
+        jne taf_bad_out;
+        xor rax, rax;
+      taf_bad_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let argv_case_short_writes_resume : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "With every write taking one byte, nothing is lost.",
+      block: {
+        sub rsp, 8;
+        call taf_reset;
+        mov rax, 1;
+        mov [rip + _taf_short], rax;
+        mov rdi, 3;
+        lea rsi, [rip + TAF_A];
+        lea rdx, [rip + TAF_B];
+        xor rcx, rcx;
+        call taf_run;
+        mov rdi, rax;
+        xor rsi, rsi;
+        lea rdx, [rip + TAF_WANT_AB];
+        lea rcx, [rip + TAF_EMPTY];
+        call taf_check;
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let argv_case_write_error_stops : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A failed write to fd 1 ends the run with status 1: the next operand is never opened, nothing goes to fd 2.",
+      block: {
+        sub rsp, 8;
+        call taf_reset;
+        mov rax, 1;
+        mov [rip + _taf_fail_write], rax;
+        mov rdi, 3;
+        lea rsi, [rip + TAF_A];
+        lea rdx, [rip + TAF_B];
+        xor rcx, rcx;
+        call taf_run;
+        mov rdi, rax;
+        mov rsi, 1;
+        lea rdx, [rip + TAF_EMPTY];
+        lea rcx, [rip + TAF_EMPTY];
+        call taf_check;
+        cmp rax, 0;
+        jne taf_epipe_out;
+        mov rax, 4;
+        mov rcx, [rip + _taf_opens];
+        cmp rcx, 1;
+        jne taf_epipe_out;
+        mov rax, 5;
+        mov rcx, [rip + _taf_closes];
+        cmp rcx, 1;
+        jne taf_epipe_out;
+        xor rax, rax;
+      taf_epipe_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let argv_case_stalled_write_resumes : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Three writes that take nothing (a full pty ring) are retried after a yield each; the output is whole and the status 0.",
+      block: {
+        sub rsp, 8;
+        call taf_reset;
+        mov rax, 3;
+        mov [rip + _taf_stall], rax;
+        mov rdi, 3;
+        lea rsi, [rip + TAF_A];
+        lea rdx, [rip + TAF_B];
+        xor rcx, rcx;
+        call taf_run;
+        mov rdi, rax;
+        xor rsi, rsi;
+        lea rdx, [rip + TAF_WANT_AB];
+        lea rcx, [rip + TAF_EMPTY];
+        call taf_check;
+        cmp rax, 0;
+        jne taf_stall_out;
+        mov rax, 4;
+        mov rcx, [rip + _taf_yields];
+        cmp rcx, 3;
+        jne taf_stall_out;
+        xor rax, rax;
+      taf_stall_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let argv_case_dead_write_gives_up : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "A write that never takes a byte fails after 65536 yields instead of spinning for ever: status 1, the next operand unopened.",
+      block: {
+        sub rsp, 8;
+        call taf_reset;
+        mov rax, 1;
+        shl rax, 40;
+        mov [rip + _taf_stall], rax;
+        mov rdi, 3;
+        lea rsi, [rip + TAF_A];
+        lea rdx, [rip + TAF_B];
+        xor rcx, rcx;
+        call taf_run;
+        mov rdi, rax;
+        mov rsi, 1;
+        lea rdx, [rip + TAF_EMPTY];
+        lea rcx, [rip + TAF_EMPTY];
+        call taf_check;
+        cmp rax, 0;
+        jne taf_dead_out;
+        mov rax, 4;
+        mov rcx, [rip + _taf_yields];
+        cmp rcx, 65536;
+        jne taf_dead_out;
+        mov rax, 5;
+        mov rcx, [rip + _taf_opens];
+        cmp rcx, 1;
+        jne taf_dead_out;
+        xor rax, rax;
+      taf_dead_out:
+        add rsp, 8;
+        ret
+      }
+    }
+
+  pub let argv_case_version : () -> u64 !{mem} @{} =
+    fn () -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "`cat --version` prints the version, opens nothing and sends no record.",
+      block: {
+        sub rsp, 8;
+        call taf_reset;
+        mov rdi, 2;
+        lea rsi, [rip + TAF_VERSION];
+        xor rdx, rdx;
+        xor rcx, rcx;
+        call taf_run;
+        mov rdi, rax;
+        xor rsi, rsi;
+        lea rdx, [rip + entry_version_msg];
+        lea rcx, [rip + TAF_EMPTY];
+        call taf_check;
+        cmp rax, 0;
+        jne taf_version_out;
+        mov rax, 4;
+        mov rcx, [rip + _taf_opens];
+        mov rdx, [rip + _taf_records];
+        add rcx, rdx;
+        cmp rcx, 0;
+        jne taf_version_out;
+        xor rax, rax;
+      taf_version_out:
+        add rsp, 8;
+        ret
+      }
+    }
+}

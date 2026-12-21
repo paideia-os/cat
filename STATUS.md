@@ -1,6 +1,6 @@
 # cat — status
 
-**Current release:** v1.3.0 (2026-12-20; syscall numbers from KernelIface). Previous: v1.2.2, v1.2.1-A (Wave L batch: #26 / #27 / #29 / #30 /
+**Current release:** v1.4.0 (2026-12-21; ships as paideia-os's /bin/cat). Previous: v1.3.0, v1.2.2, v1.2.1-A (Wave L batch: #26 / #27 / #29 / #30 /
 #31 — see the "Wave L" section below and `CHANGELOG.md`).
 
 **Wave:** R50 (Wave 2)

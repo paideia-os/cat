@@ -1,0 +1,66 @@
+// src/cat_sys.pdx — the four file syscalls cat makes, one function each, so a host test can stand in for the
+// kernel (`// host-test: wrap`). Each returns what the kernel answered: a count or fd, or -errno.
+
+module CatSys = structure {
+
+  pub let cat_sys_open : (u64) -> u64 !{mem, sysreg} @{fs} =
+    fn (path: u64) -> unsafe {
+      effects: {mem, sysreg},
+      capabilities: {fs},
+      justification: "Opens path read-only.",
+      block: {
+        xor rsi, rsi;
+        xor rdx, rdx;
+        mov rax, SYS_OPEN;
+        syscall;
+        ret
+      }
+    }
+
+  pub let cat_sys_read : (u64, u64, u64) -> u64 !{mem, sysreg} @{fs} =
+    fn (fd: u64) (buf: u64) (len: u64) -> unsafe {
+      effects: {mem, sysreg},
+      capabilities: {fs},
+      justification: "Reads at most len bytes of fd into buf.",
+      block: {
+        mov rax, SYS_READ;
+        syscall;
+        ret
+      }
+    }
+
+  pub let cat_sys_write : (u64, u64, u64) -> u64 !{mem, sysreg} @{fs} =
+    fn (fd: u64) (buf: u64) (len: u64) -> unsafe {
+      effects: {mem, sysreg},
+      capabilities: {fs},
+      justification: "Writes at most len bytes of buf to fd.",
+      block: {
+        mov rax, SYS_WRITE;
+        syscall;
+        ret
+      }
+    }
+
+  pub let cat_sys_yield : () -> u64 !{sysreg} @{sched} =
+    fn () -> unsafe {
+      effects: {sysreg}, capabilities: {sched},
+      justification: "Gives up the CPU so a write that took nothing can be retried.",
+      block: {
+        mov rax, SYS_SCHED_YIELD;
+        syscall;
+        ret
+      }
+    }
+
+  pub let cat_sys_close : (u64) -> u64 !{mem, sysreg} @{fs} =
+    fn (fd: u64) -> unsafe {
+      effects: {mem, sysreg},
+      capabilities: {fs},
+      justification: "Closes fd.",
+      block: {
+        mov rax, SYS_CLOSE;
+        syscall;
+        ret
+      }
+    }
+}

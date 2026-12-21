@@ -112,21 +112,15 @@ fi
 echo "[build] $COUNT source(s), $FAIL failure(s)"
 [ "$FAIL" -eq 0 ] || exit 1
 
-# ---- Link cat.elf from the assembled src/ objects (ENH-001, #17) ----------
-# cat is a multi-module binary (ArgvDispatch/FileRead/TtySink/Render/
-# AuditStub/FileSchema/PipeOut/RawByteChunk/StdinSource/Entry) -- unlike
-# the monorepo's self-contained src/user/cat.pdx, every object above must
-# link together against one linker script. Mirrors the monorepo build-
-# user.sh convention: `ld -nostdlib --warn-common --fatal-warnings -T
-# <script> -o <elf> <objects...>`. tests/*.o are deliberately excluded --
-# they are fixtures, not part of the shipped binary.
+# ---- Link cat.elf from the assembled src/ objects ---------------------------
+# _start is in src/main.pdx; --gc-sections keeps what it reaches. tests/*.o are not linked.
+# paideia-os links the same modules into /bin/cat (its tools/build/user-sat-sets.tsv row `cat`).
 CAT_LINK_SCRIPT="src/cat.ld"
 if [ ! -f "$CAT_LINK_SCRIPT" ]; then
     echo "[build] FAIL: linker script missing: $CAT_LINK_SCRIPT" >&2
     exit 1
 fi
 
-# --gc-sections keeps only the KernelIface constants cat names.
 echo "[link] ld -T $CAT_LINK_SCRIPT -> $BUILD_DIR/cat.elf"
 if ! ld -nostdlib --warn-common --fatal-warnings --gc-sections \
     -T "$CAT_LINK_SCRIPT" \

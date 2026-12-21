@@ -9,6 +9,9 @@ cat [-n] [-A] [--schema] <file>...      # read each file in argv order
 cat [-n] [-A]                           # zero positionals: read stdin
 ```
 
+The shipped binary (`src/main.pdx` → `cat_main`) takes operands or stdin and
+`--version`; the flag layer below (`src/argv_dispatch.pdx`) is not wired to it yet.
+
 Flags are boolean (arity 0) and may appear anywhere in `argv`. At most
 `POS_MAX = 8` file arguments per invocation; each path is bounded at
 `NAME_MAX_LEN = 255` bytes.
@@ -88,7 +91,7 @@ Behavioural notes traced to source:
   `--schema`, `--schema=value`, and a bare `--`.
 - **A bare `-` is a positional**, not a flag (`argv[i][1] == 0` falls through
   to the positional path). `argv[0]` is always skipped.
-- **`--version` is handled in `_start` (`src/entry.pdx`), not the argv
+- **`--version` is handled in `cat_main` (`src/entry.pdx`), not the argv
   parser.** As the sole argument (`argc == 2`, byte-exact `--version`) it
   prints the build version and exits 0 before `cat_reset`/`cat_parse_argv`
   ever run — ENH-005 (#20). Combined with anything else (`cat --version
@@ -303,7 +306,9 @@ deps.list                  # shared-lib deps (empty at v1.0)
 manifest.pdxsig            # dual-signed package manifest
 cat.pdxdoc                 # long-form doc, the `doc cat` back-end
 design/architecture.md     # internal shape spec (argv grammar, pipeline)
-src/entry.pdx              # Entry: _start + --version fast path
+src/main.pdx               # Main: _start, calls cat_main and exits with its status
+src/entry.pdx              # Entry: cat_main (operands or stdin, --version, diagnostics)
+src/cat_sys.pdx            # CatSys: open/read/write/close, one function each
 src/cat.ld                 # linker script (text/data/bss layout)
 src/argv_dispatch.pdx      # ArgvDispatch: argv scan + top-level dispatcher
 src/file_read.pdx          # FileRead: streaming open/read-chunk/close
@@ -320,14 +325,13 @@ src/pipe_emit.pdx          # PipeEmit: sys_semantic_send emission (#29)
 tests/                     # correctness modules (see tests/README.md)
 tools/build.sh             # assembles every src/ and tests/ .pdx
 STATUS.md                  # milestone + issue rollup
-CHANGELOG.md               # release history (v1.3.0)
+CHANGELOG.md               # release history (v1.4.0)
 MIRROR.md                  # package staging-push manifest
 ```
 
 `bash tools/build.sh` assembles every `src/` and `tests/` `.pdx` file, then
-links the `src/` objects (ENH-001, #17) via `src/cat.ld` into
-`build-out/cat.elf`, using the `_start` entry point in `src/entry.pdx`
-(`tests/*.pdx` are fixtures and are deliberately excluded from the link).
+links the `src/` objects via `src/cat.ld` into `build-out/cat.elf`, from the
+`_start` in `src/main.pdx` (`tests/*.pdx` are not linked).
 It resolves paideia-as from `$PAIDEIA_AS`, a sibling `paideia-os` checkout,
 or `$PATH`, and requires version 0.21.0 or newer. It links paideia-os's
 generated `KernelIface` module, found from `$PAIDEIA_KERNEL_IFACE`, the

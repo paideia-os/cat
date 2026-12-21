@@ -37,6 +37,7 @@ the correctness invariants, not the plumbing.
 | `m4_003_large_file_streaming.pdx`   | #13   | streaming loop + bounded working set     | 1..4          |
 | `m4_004_stdin_pipe.pdx`             | #14   | stdin path + audit-NOT-fired invariant   | 1..4          |
 | `cat_errno_map.pdx` + `errno_capture.pdx` | #31 | errno-to-diagnostic mapping (7 rows, replicates `entry.pdx`'s dispatch) | 1..7 |
+| `test_argv_forms.pdx`               | paideia-os#2816 | `cat_main`: argv forms, read/write failures (stand-in syscalls) | per case |
 | `qemu_e2e_cat_smoke.sh`             | #32   | end-to-end serial-log fingerprint (v1.1-A substrate) | 0/1/77 |
 
 Note: `qemu_e2e_cat_smoke.sh` is a bash driver script, not a `.pdx`

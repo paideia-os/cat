@@ -1,0 +1,19 @@
+// src/main.pdx — the process entry. Kept apart from Entry so host tests can link cat_main without a second _start.
+
+module Main = structure {
+
+  pub let _start : () -> () !{mem, sysreg} @{fs, sched} =
+    fn () -> unsafe {
+      effects: {mem, sysreg},
+      capabilities: {fs, sched},
+      justification: "Runs cat_main on the argc and argv execve hands over in rdi and rsi, then exits with its status.",
+      block: {
+        and rsp, -16;
+        call cat_main;
+        mov rdi, rax;
+        mov rax, SYS_EXIT;
+        syscall;
+        hlt
+      }
+    }
+}

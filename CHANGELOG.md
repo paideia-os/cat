@@ -11,6 +11,14 @@ M5 dual-signed released.
 
 ---
 
+## 1.4.0 — 2026-12-21
+
+- paideia-os links this repository's objects into `/bin/cat`; its in-tree `src/user/cat.pdx` is gone (paideia-os#2816).
+- `_start` moves to `src/main.pdx` and calls `cat_main(argc, argv)` (`src/entry.pdx`), which returns the status.
+- Writes resume after a short write; a write that takes 0 bytes (a full pty ring) yields and retries, bounded. A failed write ends the run with status 1. A null argv reads stdin.
+- The four file syscalls go through `src/cat_sys.pdx` and name `KernelIface` constants.
+- `tests/test_argv_forms.pdx`: L1 cases for every argv form, a read error, short writes and a failed write.
+
 ## 1.3.0 — 2026-12-20
 
 - `pipe_emit` names `SYS_SEMANTIC_SEND` from paideia-os's `KernelIface`; its own copy is gone (paideia-os#2814).

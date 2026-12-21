@@ -51,12 +51,12 @@
 # ---------------------------------------------------------------
 package:
   name:              cat
-  version:           1.3.0
+  version:           1.4.0
   wave:              R50 (+ Wave-B enhancement batch + Wave L)
   category:          A  # Filesystem + core utilities (plan.md §5)
   posix_ancestor:    cat
   release_date:      2026-09-13
-  git_tag:           v1.3.0
+  git_tag:           v1.4.0
   git_repo:          github.com/paideia-os/cat
   license:           MIT
   paideia_as_target: v0.36          # min toolchain for build reproducibility (bumped for #1248 mitigation)

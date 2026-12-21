@@ -1,310 +1,34 @@
-// src/entry.pdx — cat.v1.1.1-A (paideia-os/cat)
-// Entry module: process entry point with REAL sys_open/sys_read/
-// sys_write/sys_close syscalls. Retires the M1-001 STUB chain by
-// bypassing cat_dispatch entirely and inlining the byte-pump loop
-// directly in _start.
-//
-// Why this file exists — v1.1-A substrate flip
-// --------------------------------------------
-// v1.0 shipped a nine-module dispatch tree whose file-read / stdin /
-// sink paths were test-seedable stubs — file_open drew handles from
-// a FIFO seed table and ignored its path argument, and tty_write_bytes
-// wrote into a 64 KiB .bss buffer with an overflow ceiling. That
-// tree was pure specification: `cat /etc/motd` could not happen.
-// enhancement-plan.md §2 called this out; ENH-001 (#17) landed the
-// entry point + linker script but did NOT convert the substrate to
-// real syscalls, deferring the "one canonical cat" choice to ENH-002
-// (#22).
-//
-// v1.1-A resolves ENH-002 in favour of real syscalls, matching the
-// monorepo's src/user/cat.pdx (R57.M4-002, paideia-os #1798) shape.
-// The v1.1-A scope is deliberately narrow: byte-through only — no
-// -n, no -A, no --schema. Those flags are re-wired on top of the
-// real substrate in a later v1.1-B milestone (see enhancement-plan.md
-// §3(b); cat_pdxdoc updates track separately).
-//
-// v1.1.1-A patch — ENH-003 (#23) stderr diagnostics
-// -------------------------------------------------
-// v1.1.0-A collapsed EVERY open failure to `cat: <path>: not found\n`
-// and swallowed sys_read errors as EOF, then exited 0 unconditionally.
-// This patch closes ENH-003 (#23) with per-failure-mode diagnostics
-// and a POSIX-shaped exit code (0 iff every source succeeded, 1
-// otherwise):
-//
-//   Open failure (sys_open < 0) — errno-mapped:
-//     -ENOENT (-2)  -> `cat: <path>: No such file or directory\n`
-//     -EIO    (-5)  -> `cat: <path>: Input/output error\n`
-//     -EACCES (-13) -> `cat: <path>: Permission denied\n`
-//     -EFAULT (-14) -> `cat: <path>: Bad address\n`
-//     -EPERM  (-1)  -> `cat: <path>: denied by capability policy\n`
-//                       (the reserved wording for any sys_cap_invoke
-//                       denial the syscall shim's cap gate may raise;
-//                       distinguished from EACCES which is FS-level
-//                       permission, not capability policy)
-//     default       -> `cat: <path>: unknown error\n`
-//
-//   Read failure mid-copy (sys_read < 0, distinguished from EOF):
-//     -> `cat: <path>: I/O error\n`
-//     Still terminates THIS file's read loop cleanly and moves to the
-//     next positional (no attempt to distinguish read errno further
-//     at this milestone — BSD-cat parity).
-//
-// Errno dispatch keeps rax = -errno as a signed negative value and
-// negates it via `xor rcx,rcx; sub rcx, rax` (no `neg` mnemonic used —
-// avoids paideia-as encoder ambiguity), then walks a cmp-chain against
-// positive constants. Every failure path sets `rbx = 1` (had_error
-// flag, callee-save-preserved across every nested call). Final
-// `sys_exit(rbx)` yields 0 on clean and 1 on any diagnostic fired.
-//
-// The diagnostic composer is factored into two internal helpers:
-//   entry_strlen_nul(path)                -> len   (leaf, same shape
-//                                                    as rm 1.0.1's
-//                                                    Print::strlen_nul)
-//   entry_emit_diag(path, msg_ptr, msg_len) -> ()  (writes "cat: " +
-//                                                    path + msg on
-//                                                    fd 2 via three
-//                                                    sys_writes; msg
-//                                                    itself carries
-//                                                    the leading ": "
-//                                                    and trailing "\n")
-//
-// _start gains a `sub rsp, 8` alignment prologue: execve delivers
-// rsp % 16 == 8 (post-CALL SysV state — verified against rm/main.pdx's
-// 2-push + sub-8 prologue), and the new `call entry_emit_diag` sites
-// need rsp % 16 == 0 at the call boundary. Since _start ends in
-// sys_exit and never returns, the pad is never restored.
-//
-// v1.2.1-A patch — cat#29 semantic-pipe emission (Wave L)
-// ---------------------------------------------------------
-// Adds a `rbp` accumulator (total bytes successfully written across
-// every file / the stdin pass this run) and one call site at
-// `entry_done`, immediately before `sys_exit`: resolve the last
-// processed path (argv[argc-1], or the `<stdin>` pseudo-path when
-// argc < 2), call `SchemaWire::schema_wire_register` (cat#27) so
-// `cat_schema_id` is fresh, then `PipeEmit::pipe_emit_send(rbp,
-// cat_schema_id, path)` (src/pipe_emit.pdx) to emit one best-effort
-// CatPipeRecord@0.1 via `sys_semantic_send` (sysno 115). Both new
-// calls land at `entry_done`, which every existing exit path already
-// funnels through (arg-loop exhaustion, clean stdin EOF, and the
-// stdin-error branch all `jmp`/fall through to it), so no other label
-// needed a new call site. `rbp` is initialised to 0 alongside `rbx` at
-// the top of `_start` and bumped by `rax` (the write syscall's own
-// return value, guarded non-negative) immediately after each of the
-// two `sys_write(1, cat_buf, ...)` sites — see `entry_wsum_file_skip`
-// / `entry_wsum_stdin_skip`. `rbp` is otherwise unused anywhere in this
-// file (it carries no SysV-mandated role here since `_start` is
-// `@no_frame` and never returns), so repurposing it as a plain GP
-// accumulator needs no save/restore, matching this codebase's existing
-// posture toward `rbp` as an ordinary register outside `@no_frame`-less
-// functions (e.g. shell's test harnesses use it as plain scratch).
-//
-// SC+ ID discipline (frozen per R17-M1-001 / paideia-as #610,
-// sourced from paideia-os/src/user/syscall_shim.pdx):
-//   0  = sys_read(fd, buf, count)      -> count read or -errno
-//   1  = sys_write(fd, buf, count)     -> count written or -errno
-//   2  = sys_open(path, flags, mode)   -> fd or -errno
-//   3  = sys_close(fd)                 -> 0 or -errno
-//   60 = sys_exit(status)              -> never returns
-//
-// Behavior (v1.1.1-A)
-// -------------------
-//   - argc <= 1 (no positionals): read stdin (fd 0) → write stdout
-//     (fd 1) in 4096-byte chunks until EOF (n == 0). On sys_read
-//     failure (n < 0) fire cat_msg_ioerror on fd 2 (path = "<stdin>")
-//     and set had_error.
-//   - argc > 1: for each argv[i] with i in [1, argc):
-//       - sys_open(path, O_RDONLY=0, mode=0) -> fd
-//       - if fd < 0: dispatch on -errno → per-message stderr write
-//         via entry_emit_diag (see errno table in header); set rbx=1;
-//         continue to next argv[i] (no fd was opened, no close).
-//       - else: loop { n = sys_read(fd, cat_buf, 4096); if n == 0
-//         break; if n < 0 fire cat_msg_ioerror on fd 2, set rbx=1,
-//         break; sys_write(1, cat_buf, n) }; sys_close(fd).
-//   - --version fast path (argc == 2 && argv[1] == "--version"):
-//     sys_write(1, entry_version_msg, 25) then sys_exit(0), never
-//     touching the file loop or stdin loop.
-//   - Any other flag-shaped arg (e.g. "-n", "-A", "--schema") is
-//     passed straight to sys_open which returns -ENOENT — the
-//     stderr diagnostic (No such file or directory) fires and cat
-//     moves to the next positional. This is a deliberate v1.1-A
-//     regression from v1.0's argv parser (which recognised -n / -A
-//     / --schema); the flag layer re-lands in v1.1-B on top of this
-//     substrate.
-//   - Exit code: sys_exit(rbx) — 0 iff every file read cleanly, 1
-//     if any diagnostic fired (POSIX cat convention).
-//
-// argc/argv ABI
-// -------------
-// Per the frozen execve ABI (design/user/execve-abi.md in
-// paideia-os), argc arrives in rdi and argv in rsi at process
-// entry — registers, not the stack. Same posture as the monorepo
-// cat.pdx / true.pdx / echo_client.pdx / child_hello.pdx.
-//
-// Missing-file diagnostic (v1.1.1-A shape)
-// ----------------------------------------
-// Every failure surfaces on fd 2 as `cat: <path>: <reason>\n`. Open
-// failure reason comes from an errno cmp-chain (see header table);
-// mid-copy read failure reason is the fixed string "I/O error";
-// stdin read failure uses the pseudo-path `<stdin>` (staged as a
-// dedicated .rodata blob so the compose helper stays uniform).
-// Composition delegates to entry_emit_diag which does the three
-// sys_writes: `cat: ` prefix, path bytes (length via
-// entry_strlen_nul), then the trailing `: <reason>\n` blob.
-//
-// Retired stub modules (unreachable dead code post-v1.1-A)
-// --------------------------------------------------------
-// _start no longer calls cat_dispatch, so no runtime path reaches:
-//   src/argv_dispatch.pdx  (cat_dispatch, cat_parse_argv, cat_reset)
-//   src/file_read.pdx      (file_open, file_read_chunk, file_close,
-//                           file_read_seed_push, file_read_reset,
-//                           the fr_seed_* table, the 64 KiB
-//                           fr_chunk_buf .bss)
-//   src/tty_sink.pdx       (tty_reset, tty_write_bytes,
-//                           tty_write_byte, the 64 KiB tty_out_buf
-//                           .bss)
-//   src/stdin_source.pdx   (stdin_reset, stdin_seed, stdin_read_chunk)
-//   src/render.pdx         (render_reset, render_write_bytes)
-//   src/audit_stub.pdx     (audit_stub_file_read, ...)
-//   src/file_schema.pdx    (file_schema_query, ...)
-//   src/pipe_out.pdx       (pipe_forward_frame, pipe_forward_write)
-//   src/raw_byte_chunk.pdx (rbc_reset, rbc_emit_chunk)
-// These modules stay in the tree — they compile, they link, they
-// take .text + .bss address space, and the tests/ fixtures still
-// reference their symbols (tests are compiled to .o but never
-// linked, so unresolved externals there are harmless). Removing
-// them is a downstream cleanup (STATUS.md / caps.decl /
-// manifest.pdxsig / .pdxdoc all need coordinated updates), tracked
-// separately.
-//
-// Encoder guardrails (paideia-as v0.36+)
-// --------------------------------------
-// - Byte loads use `xor rax, rax; mov_b rax, [ptr]` to work around
-//   paideia-as #1248 (cmp al, imm8 currently emits as cmp rax, imm8
-//   with REX.W, so the upper bits of rax must be zero for the byte
-//   compare to observe the loaded byte cleanly). Same pattern as
-//   the monorepo cat.pdx / tokenizer.pdx / shell.pdx.
-// - Every `cmp reg, imm` uses immediate ≤ 0x7FFFFFFF (max here is
-//   4096 for the read chunk size).
-// - No `test rN, rN` (paideia-as encoder U1605); every zero-check
-//   via `cmp rN, 0`.
-// - No `sub reg, reg`; no negative `add reg, imm`.
-// - No 2-op `imul r, imm`; not needed here.
-// - No `and r11, imm` requiring imm64 expansion; r11 not used as
-//   destination for bitwise-with-immediate anywhere.
-// - String literals on single lines (multi-line `pub let =\n "..."`
-//   is invisible to tools/verify-fingerprint-coverage.sh's
-//   extractor).
-// - Module name PascalCase basename (`Entry`), no directory prefix.
-// - Reserved label prefix: every label prefixed `entry_` per the
-//   paideia-as reserved-word discipline (`loop`, `if`, etc. are
-//   keywords and bare labels using them fail to parse).
-// - `@no_frame`: _start ends in sys_exit and never returns to a
-//   caller, so the SysV callee-save contract does not apply. Same
-//   posture as every other `_start` in the paideia-os user tree
-//   (true.pdx / echo_client.pdx / child_hello.pdx / the monorepo
-//   cat.pdx).
-// - `[reg + reg*8]` SIB scale-8 for argv[i] indexing; matches
-//   monorepo cat.pdx + dispatch.pdx builtin-table walks.
+// src/entry.pdx — cat's body: each operand, or stdin when there is none, is copied to fd 1.
+// A failed open or read is reported on fd 2 and the other operands still run; a failed write ends the run,
+// since nothing reads what would follow (a closed pipe). The status is 0 only when every source copied.
+// The run ends with one CatPipeRecord@0.1 (src/pipe_emit.pdx). Syscalls go through CatSys (src/cat_sys.pdx).
 
 module Entry = structure {
 
-  // ============================================================================
-  // Scratch buffer — 4 KiB read chunk, matches sys_read/sys_write's
-  // page-sized transfer sweet spot. Lives in .bss (uninit), aligned
-  // to 8 for encoder u64-store idioms. Matches monorepo cat.pdx's
-  // cat_buf shape byte-for-byte.
-  // ============================================================================
   pub let mut cat_buf : [u8; 4096] = uninit @align(8)
+  pub let mut entry_bytes_out : u64 = uninit @align(8)  // bytes copied to fd 1 this run, for the pipe record
 
-  // ============================================================================
-  // Error-message parts. The composer emits three sys_writes on fd 2:
-  // `cat_err_prefix` ("cat: "), then the path bytes (length computed
-  // by entry_strlen_nul at diagnostic time), then one of the
-  // `cat_msg_*` suffix blobs — each of which already carries the
-  // leading ": " and the trailing "\n" so the composer stays uniform
-  // across errno branches.
-  //
-  // Every blob is immutable => .rodata, folded into the text PT_LOAD
-  // by cat.ld alongside entry_version_msg below. All literals live on
-  // a single line per tools/verify-fingerprint-coverage.sh's extractor
-  // contract.
-  //
-  // v1.1.1-A (ENH-003 / #23) added the errno-mapped suffixes plus the
-  // read-failure ("I/O error") suffix and the `<stdin>` pseudo-path
-  // used by the stdin-read-failure branch.
-  // ============================================================================
+  // Each suffix carries its own ": " and newline; the diagnostic is prefix, path, suffix.
   pub let cat_err_prefix : [u8; 6] = "cat: \0"
-  pub let cat_err_prefix_len : u64 = 5
-
   pub let cat_msg_enoent : [u8; 29] = ": No such file or directory\n\0"
-  pub let cat_msg_enoent_len : u64 = 28
-
   pub let cat_msg_eio : [u8; 22] = ": Input/output error\n\0"
-  pub let cat_msg_eio_len : u64 = 21
-
   pub let cat_msg_eacces : [u8; 21] = ": Permission denied\n\0"
-  pub let cat_msg_eacces_len : u64 = 20
-
   pub let cat_msg_efault : [u8; 15] = ": Bad address\n\0"
-  pub let cat_msg_efault_len : u64 = 14
-
   pub let cat_msg_eperm : [u8; 31] = ": denied by capability policy\n\0"
-  pub let cat_msg_eperm_len : u64 = 30
-
   pub let cat_msg_unknown : [u8; 17] = ": unknown error\n\0"
-  pub let cat_msg_unknown_len : u64 = 16
-
   pub let cat_msg_ioerror : [u8; 13] = ": I/O error\n\0"
-  pub let cat_msg_ioerror_len : u64 = 12
-
   pub let cat_stdin_path : [u8; 8] = "<stdin>\0"
-  pub let cat_stdin_path_len : u64 = 7
 
-  // ============================================================================
-  // "cat (paideia-os) 1.1.1-A\n" — 25 wire bytes + NUL. Immutable
-  // => .rodata, folded into the text PT_LOAD by cat.ld. The -A
-  // suffix marks the v1.1 substrate-flip milestone (real syscalls
-  // wired; flag layer deferred to v1.1-B). Consumers compare
-  // prefix-only; the "-A" segment is informational. v1.1.1-A adds
-  // the ENH-003 stderr diagnostic layer on top of v1.1.0-A.
-  // ============================================================================
-  pub let entry_version_msg : [u8; 24] = "cat (paideia-os) 1.3.0\n\0"
-  pub let entry_version_msg_len : u64 = 23
+  pub let entry_version_flag : [u8; 10] = "--version\0"
+  // Kept equal to PDX_TOOL_VERSION (src/tool_ident.pdx).
+  pub let entry_version_msg : [u8; 24] = "cat (paideia-os) 1.4.0\n\0"
 
-  // ============================================================================
-  // entry_strlen_nul(ptr) -> len
-  //
-  // Signature: entry_strlen_nul : (u64) -> u64 !{mem} @{}
-  //   RDI (input):  ptr — NUL-terminated byte string (interior pointer
-  //                       into the process's argv byte-page).
-  //   RAX (output): len — bytes before the terminator (NUL excluded);
-  //                       0 on empty string.
-  //
-  // Byte-loop strlen used by entry_emit_diag to compute the length of
-  // the argv[i] path (or the `<stdin>` pseudo-path) before the fd-2
-  // sys_write. Same idiom as rm 1.0.1's Print::strlen_nul and
-  // mkfs.pdxfs's format_record_strlen: xor rax,rax initialises the
-  // counter; xor rcx,rcx + mov_b rcx,[rdi] loads the current byte
-  // with the paideia-as #1248 mitigation; cmp rcx,0 branches on NUL;
-  // add rax,1 + add rdi,1 advance both counter and cursor.
-  //
-  // Register plan (leaf; no push/pop; only caller-save touched):
-  //   rax = counter (return value)
-  //   rcx = byte load scratch
-  //   rdi = cursor (advances one byte per iteration)
-  //
-  // Labels prefixed entry_strlen_ per the paideia-as reserved-label
-  // discipline (`loop` is a keyword; entry_strlen_head is used
-  // instead of entry_strlen_loop). rsp % 16 == 8 on entry (post-CALL
-  // SysV state) stays 8 with no nested calls, so no alignment pad
-  // is needed.
-  // ============================================================================
   pub let entry_strlen_nul : (u64) -> u64 !{mem} @{} =
     fn (ptr: u64) -> unsafe {
       effects: {mem}, capabilities: {},
-      justification: "cat.v1.1.1-A (ENH-003 / #23) entry_strlen_nul. Byte-loop strlen over a NUL-terminated path; returns byte count in rax (NUL excluded). Called from entry_emit_diag to compute the argv[i] path length (or `<stdin>` pseudo-path length) for the fd-2 sys_write. Same idiom as rm 1.0.1's Print::strlen_nul and mkfs.pdxfs's format_record_strlen. xor rax,rax initialises the counter; xor rcx,rcx + mov_b rcx,[rdi] loads the current byte with the paideia-as #1248 mitigation (cmp rcx,0 rather than cmp cl,0 to sidestep the REX.W byte-compare ambiguity); cmp rcx,0 branches on NUL; add rax,1 + add rdi,1 advance both counter and cursor; jmp entry_strlen_head repeats. Leaf function — only caller-save registers touched (rax/rcx/rdi), no push/pop parity, rsp % 16 == 8 on entry stays 8 with no nested calls. Pointer lifetime owned by the caller: the argv byte-page the shell owns bounds the walk. No test mnemonic; every zero-check via cmp reg,0. Labels prefixed entry_strlen_ (paideia-as reserved-label discipline; `loop` is a keyword so entry_strlen_head is used instead of entry_strlen_loop).",
+      justification: "Length of a NUL-terminated string, the NUL excluded.",
       block: {
-        xor rax, rax;                       // counter = 0
+        xor rax, rax;
       entry_strlen_head:
         xor rcx, rcx;
         mov_b rcx, [rdi];
@@ -314,407 +38,317 @@ module Entry = structure {
         add rdi, 1;
         jmp entry_strlen_head;
       entry_strlen_done:
-        ret;
+        ret
       }
     }
 
-  // ============================================================================
-  // entry_emit_diag(path, msg_ptr, msg_len) -> ()
-  //
-  // Signature: entry_emit_diag : (u64, u64, u64) -> () !{mem, sysreg} @{fs}
-  //   RDI: path    — NUL-terminated path pointer (argv[i] or cat_stdin_path)
-  //   RSI: msg_ptr — .rodata pointer to one of the cat_msg_* blobs
-  //   RDX: msg_len — length in bytes of the cat_msg_* blob (its
-  //                  _len sibling)
-  //
-  // Composes the fd-2 diagnostic `cat: <path><msg>` (msg already
-  // carries the leading `: ` and the trailing `\n`) via three
-  // sys_writes:
-  //   (a) write(2, cat_err_prefix, 5)
-  //   (b) write(2, path, entry_strlen_nul(path))
-  //   (c) write(2, msg_ptr, msg_len)
-  //
-  // Register plan (3-push callee-save prologue; rsp % 16 == 0 at
-  // every nested call site):
-  //   r12 = path      (preserved across the strlen call so the
-  //                    subsequent write can use it as buf)
-  //   r13 = msg_ptr   (preserved for step c)
-  //   r14 = msg_len   (preserved for step c)
-  //
-  // Entry rsp % 16 == 8 (post-CALL SysV state); 3 pushes (24 bytes)
-  // lands rsp = 8 - 24 = -16 → rsp % 16 == 0 for the nested
-  // entry_strlen_nul call. All three pushed registers are callee-save
-  // under SysV so the caller (_start's file/stdin loops) can rely on
-  // r12/r13/r14 being restored on ret (even though _start itself
-  // uses r13/r14 as the argc/argv registers frozen from execve, they
-  // survive entry_emit_diag intact).
-  //
-  // Return values of the three sys_writes are ignored (defensive
-  // short-write retry is dead code at v1.1-A given the R17 tty0
-  // backing is length-honoring; same posture as the byte-pump loop
-  // in _start).
-  //
-  // Labels prefixed entry_emit_ per the paideia-as reserved-label
-  // discipline. No test mnemonic; every zero-check via cmp reg,0.
-  // ============================================================================
-  pub let entry_emit_diag : (u64, u64, u64) -> () !{mem, sysreg} @{fs} =
-    fn (path: u64) (msg_ptr: u64) (msg_len: u64) -> unsafe {
-      effects: {mem, sysreg},
-      capabilities: {fs},
-      justification: "cat.v1.1.1-A (ENH-003 / #23) entry_emit_diag. Composes the fd-2 diagnostic `cat: <path><msg>` for every failure branch (open-errno dispatch, mid-copy read failure, stdin read failure). msg_ptr points at one of the cat_msg_* .rodata blobs which already carries the leading `: ` and the trailing `\\n`, so the composer stays uniform across errno branches without per-branch string concatenation. Three sys_writes: (a) prefix `cat: ` (5 bytes) from cat_err_prefix, (b) path bytes with length from entry_strlen_nul (called with rdi=path; rax=len; then rdx=rax, rsi=path, rdi=2, rax=SYS_WRITE=1, syscall), (c) msg_ptr for msg_len bytes. sys_write return ignored per the same posture as _start's byte-pump loop (R17 tty0 is length-honoring; short-write retry would be defensive dead code at this milestone). 3-push callee-save prologue: r12=path (survives strlen call so step (b) can use it as buf), r13=msg_ptr (survives for step (c)), r14=msg_len (survives for step (c)). Entry rsp%16==8 (post-CALL SysV); 3 pushes (24 bytes) lands rsp%16==0 at the nested entry_strlen_nul call site. r12/r13/r14 are all callee-save so the caller's own use of them (_start's r13=argc, r14=argv) is preserved on ret. Encoder guardrails: no test mnemonic (every zero-check via cmp reg,0 — though no zero-checks fire on this hot path); all cmp immediates ≤ 4096 (SC+ IDs); string literals unused inside the body itself. Labels prefixed entry_emit_ per the paideia-as reserved-label discipline.",
+  // entry_streq(a, b) -> 1 when the NUL-terminated strings are equal, else 0.
+  pub let entry_streq : (u64, u64) -> u64 !{mem} @{} =
+    fn (a: u64) (b: u64) -> unsafe {
+      effects: {mem}, capabilities: {},
+      justification: "Byte-wise compare up to the first NUL.",
       block: {
-        // ---- prologue: 3 pushes for 16-byte alignment at strlen call ----
+      entry_streq_head:
+        xor rcx, rcx;
+        mov_b rcx, [rdi];
+        xor rdx, rdx;
+        mov_b rdx, [rsi];
+        cmp rcx, rdx;
+        jne entry_streq_ne;
+        cmp rcx, 0;
+        je entry_streq_eq;
+        add rdi, 1;
+        add rsi, 1;
+        jmp entry_streq_head;
+      entry_streq_ne:
+        xor rax, rax;
+        jmp entry_streq_out;
+      entry_streq_eq:
+        mov rax, 1;
+      entry_streq_out:
+        ret
+      }
+    }
+
+  // entry_write_all(fd, buf, len) -> 0 once every byte is written, else 1.
+  pub let entry_write_all : (u64, u64, u64) -> u64 !{mem, sysreg} @{fs, sched} =
+    fn (fd: u64) (buf: u64) (len: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs, sched},
+      justification: "A short write is resumed. A write that takes nothing (a full pty ring) yields and retries up to ENTRY_WRITE_YIELDS times in a row, then fails; an error, or more than asked, fails at once. rbx=fd, r12=cursor, r13=bytes left, r14=stalls.",
+      block: {
+        push rbx;
         push r12;
         push r13;
         push r14;
-
-        mov r12, rdi;                       // r12 = path
-        mov r13, rsi;                       // r13 = msg_ptr
-        mov r14, rdx;                       // r14 = msg_len
-
-        // ---- (a) sys_write(2, cat_err_prefix, 5). SC+ ID 1. ----
-        mov rdi, 2;
-        lea rsi, [rip + cat_err_prefix];
-        mov rdx, 5;
+        sub rsp, 8;
+        mov rbx, rdi;
+        mov r12, rsi;
+        mov r13, rdx;
+        xor r14, r14;
+      entry_wa_head:
+        cmp r13, 0;
+        je entry_wa_ok;
+        mov rdi, rbx;
+        mov rsi, r12;
+        mov rdx, r13;
+        call cat_sys_write;
+        cmp rax, 0;
+        jl entry_wa_fail;
+        je entry_wa_stall;
+        cmp rax, r13;
+        ja entry_wa_fail;
+        add r12, rax;
+        sub r13, rax;
+        xor r14, r14;
+        jmp entry_wa_head;
+      entry_wa_stall:
+        add r14, 1;
+        cmp r14, 65536;                  // ENTRY_WRITE_YIELDS
+        ja entry_wa_fail;
+        call cat_sys_yield;
+        jmp entry_wa_head;
+      entry_wa_fail:
         mov rax, 1;
-        syscall;
-
-        // ---- (b) sys_write(2, path, strlen(path)). SC+ ID 1. ----
-        mov rdi, r12;
-        call entry_strlen_nul;              // rax = strlen(path)
-        mov rdx, rax;                       // count = strlen (before rax clobber)
-        mov rsi, r12;                       // buf  = path
-        mov rdi, 2;                         // fd   = stderr
-        mov rax, 1;                         // SYS_WRITE
-        syscall;
-
-        // ---- (c) sys_write(2, msg_ptr, msg_len). SC+ ID 1. ----
-        mov rdi, 2;
-        mov rsi, r13;
-        mov rdx, r14;
-        mov rax, 1;
-        syscall;
-
+        jmp entry_wa_out;
+      entry_wa_ok:
+        xor rax, rax;
+      entry_wa_out:
+        add rsp, 8;
         pop r14;
         pop r13;
         pop r12;
-        ret;
+        pop rbx;
+        ret
       }
     }
 
-  // ============================================================================
-  // _start — process entry point. Never returns.
-  //
-  // Register plan (all callee-save, freely clobbered under @no_frame):
-  //   rbx = had_error flag (0 = clean, 1 = ≥1 diagnostic fired).
-  //         Preserved across every entry_emit_diag call (SysV
-  //         callee-save; the helper never touches rbx). Consumed by
-  //         the final sys_exit — the process exits with rbx as the
-  //         status byte (0 on clean, 1 on any failure).
-  //   r12 = fd (current open file, valid inside the read/write loop)
-  //   r13 = argc (loaded once from rdi, frozen execve ABI register).
-  //         Preserved across entry_emit_diag (which push/pops r13).
-  //   r14 = argv (loaded once from rsi, frozen execve ABI register).
-  //         Preserved across entry_emit_diag (which push/pops r14).
-  //   r15 = i (current argv index; starts at 1, advances by 1 per arg).
-  //         Callee-save under SysV; preserved across every call.
-  //   rbp = total bytes successfully written this run (v1.2.1-A,
-  //         cat#29). Initialised to 0 alongside rbx; bumped by the
-  //         write syscall's own return value (guarded non-negative)
-  //         at both sys_write(1, cat_buf, ...) sites. Consumed at
-  //         entry_done as pipe_emit_send's bytes_written argument.
-  //   r10 = argv[1] pointer, --version fast-path only
-  //   rcx = scratch (negation of errno, per-branch)
-  //
-  // Alignment: execve delivers rsp % 16 == 8 (post-CALL SysV state,
-  // verified against rm/main.pdx's 2-push + sub-8 prologue). The
-  // v1.1.1-A patch adds `call entry_emit_diag` sites which need
-  // rsp % 16 == 0 at the call boundary, so _start prologue includes
-  // a `sub rsp, 8` alignment pad. _start ends in sys_exit and never
-  // returns, so the pad is never restored (matches the @no_frame
-  // posture — no callee-save contract to honour).
-  //
-  // Effects: {mem, sysreg} — mem for the register-to-register argc/
-  //   argv shuffle, cat_buf staging, the version-string byte compares,
-  //   and the errno cmp-chain; sysreg for every raw `syscall`.
-  // Caps: @{fs, sched} — fs for sys_read / sys_write / sys_open /
-  //   sys_close (all fs-gated in the shim); sched for sys_exit's
-  //   task teardown. entry_emit_diag inherits @{fs}.
-  // ============================================================================
-  pub let _start : () -> () !{mem, sysreg} @{fs, sched} =
-    fn () -> unsafe {
-      effects: {mem, sysreg},
-      capabilities: {fs, sched},
-      justification: "cat.v1.1.1-A (paideia-os/cat) _start. v1.1.1-A closes ENH-003 (#23): stderr diagnostics on open failure (errno-mapped), cap denial (EPERM -> `denied by capability policy`), and mid-copy sys_read I/O error; exit code 0 iff every source succeeded, 1 otherwise (POSIX cat convention). Preserves the v1.1.0-A substrate: inlines the four SC+ syscalls it needs (read=0, write=1, open=2, close=3, exit=60) directly in _start rather than calling cat_dispatch. Sequence: (0) sub rsp, 8 — align rsp for the entry_emit_diag call sites (execve delivers rsp%16==8 per rm/main.pdx precedent; -8 yields 0 for SysV CALL). xor rbx, rbx — had_error flag = 0. (1) mov r13, rdi (argc); mov r14, rsi (argv) per the frozen execve ABI (design/user/execve-abi.md — registers, not the stack). (2) --version fast path: if argc == 2, load argv[1] into r10, byte-compare against '--version\\0' (10 bytes including NUL) using the xor rax,rax + mov_b + cmp rax, imm pattern (#1248 workaround). Exact match -> sys_write(1, entry_version_msg, 25); sys_exit(0), never touching the file loop. Any mismatch falls through to entry_after_version. (3) If argc < 2, jmp entry_stdin_loop (v1.1-A: zero positionals = stdin passthrough). (4) Otherwise mov r15, 1 (i = 1, skip argv[0] = program name) and enter entry_arg_loop. (5) entry_arg_loop: cmp r15, r13; jge entry_done when out of args. (6) sys_open(argv[r15], O_RDONLY=0, mode=0) — rdi = [r14 + r15*8] (SIB scale-8 argv indexing), rsi = 0, rdx = 0, rax = 2, syscall. rax = fd or -errno. (7) On rax < 0 (cmp rax, 0; jl): entry_open_err negates rax via xor rcx,rcx; sub rcx, rax; mov rax, rcx (no `neg` mnemonic — avoids paideia-as encoder ambiguity), then dispatches through a cmp-chain against positive errno values (2=ENOENT, 5=EIO, 13=EACCES, 14=EFAULT, 1=EPERM) to select the right cat_msg_* blob. Each branch loads (rdi=path, rsi=&cat_msg_*, rdx=len) then calls entry_emit_diag which composes the three fd-2 sys_writes (`cat: ` + path + `: <reason>\\n`). Every branch sets rbx=1 (had_error). Default (no match) uses cat_msg_unknown. Then jmp entry_arg_next. No fd was opened -> no sys_close on the error path. -EPERM is the reserved wording for any sys_cap_invoke cap denial the syscall shim's cap gate may raise; distinguished from -EACCES which is filesystem-level permission (not capability policy). (8) On rax >= 0: mov r12, rax (r12 = fd), enter entry_read_loop. (9) sys_read(r12, cat_buf, 4096) — rdi = r12, rsi = &cat_buf, rdx = 4096, rax = 0, syscall. rax = n or 0 (EOF) or -errno. (10) cmp rax, 0; je entry_read_done (EOF, clean); jl entry_read_err (I/O error); otherwise fall through to write. (11) sys_write(1, cat_buf, rax) — mov rdx, rax BEFORE the rax clobber, then rdi = 1, rsi = &cat_buf, rax = 1, syscall. Return value ignored (short-write retry is defensive dead code at v1.1-A given the R17 tty0 backing is length-honoring). jmp entry_read_loop. (11a) entry_read_err: mov rdi, [r14 + r15*8] (path), lea rsi, [rip + cat_msg_ioerror], mov rdx, 12, call entry_emit_diag; mov rbx, 1 (had_error); fall through to entry_read_done to still close the fd. (12) entry_read_done: sys_close(r12) — rdi = r12, rax = 3, syscall (return ignored, matches BSD cat + init.pdx sys_close discipline). jmp entry_arg_next. (13) entry_arg_next: add r15, 1; jmp entry_arg_loop. (14) entry_stdin_loop: sys_read(0, cat_buf, 4096). rax == 0 -> entry_done (EOF); rax < 0 -> entry_stdin_err (emit cat_msg_ioerror with cat_stdin_path pseudo-path, set rbx=1, jmp entry_done); else sys_write(1, cat_buf, n) and loop. (15) entry_done: v1.2.1-A (cat#29) inserts the semantic-pipe emission HERE, before step 9's sys_exit, since every predecessor (arg-loop exhaustion, clean stdin EOF, stdin-error) already funnels through this one label. (15a) cmp r13, 2; jl entry_pipe_path_stdin resolves the path to summarise: argc >= 2 takes r9 = r13 - 1 (via mov+sub, no `sub reg,reg` ambiguity since r13 survives untouched) then r9 = [r14 + r9*8] (argv[argc-1], SIB scale-8 matching the file/argv indexing used throughout this function); argc < 2 takes r9 = &cat_stdin_path instead. (15b) call schema_wire_register (SchemaWire, src/schema_wire.pdx, cat#27) refreshes cat_schema_id; r9/r13/r14/rbx/rbp all survive it untouched (that function only touches rdi/rax/r11 plus a stack-neutral sub/add rsp,8 bracket). (15c) lea r10, [rip + cat_schema_id]; mov rax, [r10] loads the fresh id into rax (a fresh register, not r10 itself, matching this file's own established `lea r11,[sym]; mov rY,[r11]` two-register idiom rather than a self-referential `mov r10,[r10]`). (15d) mov rdi, rbp; mov rsi, rax; mov rdx, r9; call pipe_emit_send (PipeEmit, src/pipe_emit.pdx, cat#29) emits one best-effort CatPipeRecord@0.1 via sys_semantic_send; its return value is discarded exactly like every syscall return in this file's byte-pump loops. Neither new call touches rbx, so step 9 is unaffected. (16) Step 9 (unchanged): sys_exit(rbx) — rdi = rbx (0 on clean, 1 on had_error), rax = 60, syscall (never returns). Defensive hlt for impossible fallthrough. @no_frame because _start ends in sys_exit and never returns — the SysV callee-save contract does not apply. The `sub rsp, 8` alignment pad is never restored (and remains sufficient for the two new call sites at entry_done — no intervening push/pop since step 0 changes rsp's value, so rsp%16==0 holds at every CALL in this function, entry_pipe_path_ready's included). All labels prefixed `entry_` per the paideia-as reserved-word discipline. All `cmp reg, imm` immediates ≤ 4096 (SC+ IDs, argc guard, byte-value compares, positive errno constants ≤ 14). No test mnemonic. No 2-op imul. No `and r11, imm64`. No `neg` mnemonic (errno negation via xor+sub; argc-1 via mov+sub, also not `sub reg,reg`). Byte loads use xor rax,rax + mov_b (#1248). String literals on single lines (fingerprint-extractor requirement). rbp (v1.2.1-A) is initialised to 0 alongside rbx at step 0 and bumped by `cmp rax,0; jl <skip>; add rbp,rax` immediately after each of the two sys_write(1, cat_buf, ...) sites (file-loop step 7 and the stdin loop) — rax there is the write syscall's OWN return value (bytes actually written, or -errno), not the read count, so a partial or failed write contributes correctly (0 or the true partial count) rather than double-counting the read side.",
+  // entry_write_cstr(fd, s) -> entry_write_all(fd, s, strlen(s)).
+  pub let entry_write_cstr : (u64, u64) -> u64 !{mem, sysreg} @{fs, sched} =
+    fn (fd: u64) (s: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs, sched},
+      justification: "rbx=fd, r12=s across the strlen call.",
       block: {
-        // ---- Step 0: align rsp for entry_emit_diag call sites ------------
-        // execve delivers rsp%16==8 (post-CALL SysV state, verified against
-        // rm/main.pdx's 2-push + sub-8 prologue). -8 yields 0 for CALL.
-        // Never restored — _start ends in sys_exit.
+        push rbx;
+        push r12;
         sub rsp, 8;
+        mov rbx, rdi;
+        mov r12, rsi;
+        mov rdi, rsi;
+        call entry_strlen_nul;
+        mov rdx, rax;
+        mov rdi, rbx;
+        mov rsi, r12;
+        call entry_write_all;
+        add rsp, 8;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
 
-        // ---- had_error flag init: rbx = 0 (callee-save, survives calls) --
+  // entry_emit_diag(path, msg): `cat: <path><msg>` on fd 2.
+  pub let entry_emit_diag : (u64, u64) -> () !{mem, sysreg} @{fs, sched} =
+    fn (path: u64) (msg: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs, sched},
+      justification: "A diagnostic that cannot be written is dropped: the status already records the failure.",
+      block: {
+        push rbx;
+        push r12;
+        sub rsp, 8;
+        mov rbx, rdi;
+        mov r12, rsi;
+        mov rdi, 2;
+        lea rsi, [rip + cat_err_prefix];
+        call entry_write_cstr;
+        mov rdi, 2;
+        mov rsi, rbx;
+        call entry_write_cstr;
+        mov rdi, 2;
+        mov rsi, r12;
+        call entry_write_cstr;
+        add rsp, 8;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  // entry_open_err_msg(-errno) -> the cat_msg_* suffix for a failed open. Errno values are Linux's, as the kernel's.
+  pub let entry_open_err_msg : (u64) -> u64 !{} @{} =
+    fn (err: u64) -> unsafe {
+      effects: {}, capabilities: {},
+      justification: "EPERM is a capability denial, kept apart from the filesystem's EACCES.",
+      block: {
+        xor rcx, rcx;
+        sub rcx, rdi;
+        lea rax, [rip + cat_msg_enoent];
+        cmp rcx, 2;
+        je entry_oem_out;
+        lea rax, [rip + cat_msg_eio];
+        cmp rcx, 5;
+        je entry_oem_out;
+        lea rax, [rip + cat_msg_eacces];
+        cmp rcx, 13;
+        je entry_oem_out;
+        lea rax, [rip + cat_msg_efault];
+        cmp rcx, 14;
+        je entry_oem_out;
+        lea rax, [rip + cat_msg_eperm];
+        cmp rcx, 1;
+        je entry_oem_out;
+        lea rax, [rip + cat_msg_unknown];
+      entry_oem_out:
+        ret
+      }
+    }
+
+  // entry_copy(fd, path) -> 0 at EOF, 1 after a read error (reported against path), 2 after a write error.
+  pub let entry_copy : (u64, u64) -> u64 !{mem, sysreg} @{fs, sched} =
+    fn (fd: u64) (path: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs, sched},
+      justification: "rbx=fd, r12=path, r13=bytes of the chunk in flight.",
+      block: {
+        push rbx;
+        push r12;
+        push r13;
+        mov rbx, rdi;
+        mov r12, rsi;
+      entry_copy_head:
+        mov rdi, rbx;
+        lea rsi, [rip + cat_buf];
+        mov rdx, 4096;
+        call cat_sys_read;
+        cmp rax, 0;
+        je entry_copy_eof;
+        jl entry_copy_read_err;
+        mov r13, rax;
+        mov rdi, 1;
+        lea rsi, [rip + cat_buf];
+        mov rdx, r13;
+        call entry_write_all;
+        cmp rax, 0;
+        jne entry_copy_write_err;
+        mov rax, [rip + entry_bytes_out];
+        add rax, r13;
+        mov [rip + entry_bytes_out], rax;
+        jmp entry_copy_head;
+      entry_copy_read_err:
+        mov rdi, r12;
+        lea rsi, [rip + cat_msg_ioerror];
+        call entry_emit_diag;
+        mov rax, 1;
+        jmp entry_copy_out;
+      entry_copy_write_err:
+        mov rax, 2;
+        jmp entry_copy_out;
+      entry_copy_eof:
+        xor rax, rax;
+      entry_copy_out:
+        pop r13;
+        pop r12;
+        pop rbx;
+        ret
+      }
+    }
+
+  // cat_main(argc, argv) -> exit status. A null argv reads stdin, as no operand does.
+  pub let cat_main : (u64, u64) -> u64 !{mem, sysreg} @{fs, sched} =
+    fn (argc: u64) (argv: u64) -> unsafe {
+      effects: {mem, sysreg}, capabilities: {fs, sched},
+      justification: "rbx=status, rbp=open fd, r12=record path or copy result, r13=argc, r14=argv, r15=operand index. `--version` alone answers before any copy and sends no record.",
+      block: {
+        push rbx;
+        push rbp;
+        push r12;
+        push r13;
+        push r14;
+        push r15;
+        sub rsp, 8;
         xor rbx, rbx;
-
-        // ---- v1.2.1-A (cat#29): total bytes-written accumulator init ----
-        xor rbp, rbp;
-
-        // ---- Step 1: read argc/argv from the frozen execve ABI regs ----
-        mov r13, rdi;                       // r13 = argc
-        mov r14, rsi;                       // r14 = argv
-
-        // ---- Step 2: --version fast path (argc == 2 && argv[1] == "--version") ----
+        xor rax, rax;
+        mov [rip + entry_bytes_out], rax;
+        mov r13, rdi;
+        mov r14, rsi;
+        cmp r14, 0;
+        jne cat_main_argv_ok;
+        xor r13, r13;
+      cat_main_argv_ok:
         cmp r13, 2;
-        jne entry_after_version;
-
-        mov r10, [r14 + 8];                 // r10 = argv[1]
-
-        xor rax, rax; mov_b rax, [r10];     cmp rax, 0x2D; jne entry_after_version;  // '-'
-        xor rax, rax; mov_b rax, [r10 + 1]; cmp rax, 0x2D; jne entry_after_version;  // '-'
-        xor rax, rax; mov_b rax, [r10 + 2]; cmp rax, 0x76; jne entry_after_version;  // 'v'
-        xor rax, rax; mov_b rax, [r10 + 3]; cmp rax, 0x65; jne entry_after_version;  // 'e'
-        xor rax, rax; mov_b rax, [r10 + 4]; cmp rax, 0x72; jne entry_after_version;  // 'r'
-        xor rax, rax; mov_b rax, [r10 + 5]; cmp rax, 0x73; jne entry_after_version;  // 's'
-        xor rax, rax; mov_b rax, [r10 + 6]; cmp rax, 0x69; jne entry_after_version;  // 'i'
-        xor rax, rax; mov_b rax, [r10 + 7]; cmp rax, 0x6F; jne entry_after_version;  // 'o'
-        xor rax, rax; mov_b rax, [r10 + 8]; cmp rax, 0x6E; jne entry_after_version;  // 'n'
-        xor rax, rax; mov_b rax, [r10 + 9]; cmp rax, 0;    jne entry_after_version;  // NUL
-
-        // Exact match: sys_write(1, entry_version_msg, 25). SC+ ID 1.
+        jne cat_main_operands;
+        mov rdi, [r14 + 8];
+        lea rsi, [rip + entry_version_flag];
+        call entry_streq;
+        cmp rax, 0;
+        je cat_main_operands;
         mov rdi, 1;
         lea rsi, [rip + entry_version_msg];
-        mov rdx, 23;
-        mov rax, 1;
-        syscall;
-
-        // sys_exit(0). SC+ ID 60. Never returns.
+        call entry_write_cstr;
+        xor rax, rax;
+        jmp cat_main_out;
+      cat_main_operands:
+        cmp r13, 2;
+        jae cat_main_files;
         xor rdi, rdi;
-        mov rax, 60;
-        syscall;
-        hlt;
-
-      entry_after_version:
-        // ---- Step 3: zero-positionals branch (argc < 2 -> stdin) ----
-        cmp r13, 2;
-        jl entry_stdin_loop;
-
-        // ---- Step 4: file loop init ---------------------------------------
-        mov r15, 1;                         // i = 1 (skip argv[0])
-
-      entry_arg_loop:
-        // Out of args? Exit clean.
+        lea rsi, [rip + cat_stdin_path];
+        call entry_copy;
+        cmp rax, 0;
+        je cat_main_stdin_ok;
+        mov rbx, 1;
+      cat_main_stdin_ok:
+        lea r12, [rip + cat_stdin_path];
+        jmp cat_main_record;
+      cat_main_files:
+        mov r15, 1;
+      cat_main_file_head:
         cmp r15, r13;
-        jge entry_done;
-
-        // ---- Step 5: sys_open(argv[r15], O_RDONLY=0, mode=0). SC+ ID 2. ----
-        mov rdi, [r14 + r15*8];             // rdi = argv[i] (char*)
-        xor rsi, rsi;                       // flags = O_RDONLY = 0
-        xor rdx, rdx;                       // mode  = 0 (ignored for RDONLY)
-        mov rax, 2;                         // SC+ ID 2 = sys_open
-        syscall;
-        // rax = fd (>= 0 on success) or -errno.
-
-        // Missing / permission / EISDIR / EBADF etc -> error path.
+        jae cat_main_files_done;
+        mov rdi, [r14 + r15*8];
+        call cat_sys_open;
         cmp rax, 0;
-        jl entry_open_err;
-
-        mov r12, rax;                       // r12 = fd
-
-      entry_read_loop:
-        // ---- Step 6: sys_read(fd, cat_buf, 4096). SC+ ID 0. ----
-        mov rdi, r12;                       // fd
-        lea rsi, [rip + cat_buf];           // buf
-        mov rdx, 4096;                      // count
-        mov rax, 0;                         // SC+ ID 0 = sys_read
-        syscall;
-        // rax = n (bytes read), 0 (EOF), or -errno.
-
-        // n == 0 -> EOF (clean). n < 0 -> I/O error branch.
-        cmp rax, 0;
-        je entry_read_done;
-        jl entry_read_err;
-
-        // ---- Step 7: sys_write(1, cat_buf, n). SC+ ID 1. ----
-        mov rdx, rax;                       // count = n (before rax clobber)
-        mov rdi, 1;                         // fd = stdout
-        lea rsi, [rip + cat_buf];           // buf
-        mov rax, 1;                         // SC+ ID 1 = sys_write
-        syscall;
-        // rax = bytes written or -errno.
-
-        // ---- v1.2.1-A (cat#29): accumulate bytes actually written -------
-        cmp rax, 0;
-        jl entry_wsum_file_skip;
-        add rbp, rax;
-      entry_wsum_file_skip:
-
-        jmp entry_read_loop;
-
-      entry_read_err:
-        // ---- I/O error mid-copy: `cat: <path>: I/O error\n` to fd 2 -----
-        mov rdi, [r14 + r15*8];             // rdi = path (argv[i])
-        lea rsi, [rip + cat_msg_ioerror];   // rsi = msg
-        mov rdx, 12;                        // rdx = msg_len
-        call entry_emit_diag;
-        mov rbx, 1;                         // had_error = 1
-
-        // Fall through to entry_read_done to still close the fd.
-
-      entry_read_done:
-        // ---- Step 8: sys_close(fd). SC+ ID 3. ----
-        mov rdi, r12;                       // fd
-        mov rax, 3;                         // SC+ ID 3 = sys_close
-        syscall;
-        // rax = 0 or -errno. Ignored per justification.
-
-        jmp entry_arg_next;
-
-      entry_open_err:
-        // ---- Open failure: dispatch on -errno to select the msg ---------
-        //
-        // Negate rax to get positive errno. No `neg` mnemonic (avoids
-        // paideia-as encoder ambiguity); use xor+sub instead.
-        xor rcx, rcx;
-        sub rcx, rax;                       // rcx = 0 - (-errno) = errno
-        mov rax, rcx;                       // rax = |errno|
-
-        // Load path once into rdi (all branches use it as arg 1).
-        mov rdi, [r14 + r15*8];             // rdi = path (argv[i])
-
-        cmp rax, 2;                         // ENOENT
-        je entry_open_err_enoent;
-        cmp rax, 5;                         // EIO
-        je entry_open_err_eio;
-        cmp rax, 13;                        // EACCES
-        je entry_open_err_eacces;
-        cmp rax, 14;                        // EFAULT
-        je entry_open_err_efault;
-        cmp rax, 1;                         // EPERM (cap-denied)
-        je entry_open_err_eperm;
-        jmp entry_open_err_unknown;
-
-      entry_open_err_enoent:
-        lea rsi, [rip + cat_msg_enoent];
-        mov rdx, 28;
+        jl cat_main_open_err;
+        mov rbp, rax;
+        mov rdi, rax;
+        mov rsi, [r14 + r15*8];
+        call entry_copy;
+        mov r12, rax;
+        mov rdi, rbp;
+        call cat_sys_close;
+        cmp r12, 0;
+        je cat_main_file_next;
+        mov rbx, 1;
+        cmp r12, 2;
+        je cat_main_files_done;
+        jmp cat_main_file_next;
+      cat_main_open_err:
+        mov rdi, rax;
+        call entry_open_err_msg;
+        mov rsi, rax;
+        mov rdi, [r14 + r15*8];
         call entry_emit_diag;
         mov rbx, 1;
-        jmp entry_arg_next;
-
-      entry_open_err_eio:
-        lea rsi, [rip + cat_msg_eio];
-        mov rdx, 21;
-        call entry_emit_diag;
-        mov rbx, 1;
-        jmp entry_arg_next;
-
-      entry_open_err_eacces:
-        lea rsi, [rip + cat_msg_eacces];
-        mov rdx, 20;
-        call entry_emit_diag;
-        mov rbx, 1;
-        jmp entry_arg_next;
-
-      entry_open_err_efault:
-        lea rsi, [rip + cat_msg_efault];
-        mov rdx, 14;
-        call entry_emit_diag;
-        mov rbx, 1;
-        jmp entry_arg_next;
-
-      entry_open_err_eperm:
-        lea rsi, [rip + cat_msg_eperm];
-        mov rdx, 30;
-        call entry_emit_diag;
-        mov rbx, 1;
-        jmp entry_arg_next;
-
-      entry_open_err_unknown:
-        lea rsi, [rip + cat_msg_unknown];
-        mov rdx, 16;
-        call entry_emit_diag;
-        mov rbx, 1;
-        jmp entry_arg_next;
-
-      entry_arg_next:
-        add r15, 1;                         // i += 1
-        jmp entry_arg_loop;
-
-        // ==============================================================
-        //   Stdin passthrough (argc <= 1 branch from entry_after_version)
-        //   Reads fd 0 in 4096-byte chunks -> writes fd 1 until EOF.
-        //   Matches the v1.1-A behavior clause: 'If argv empty, cat
-        //   stdin (fd 0) to stdout (fd 1)'.
-        //   v1.1.1-A: distinguish EOF (rax == 0) from I/O error
-        //   (rax < 0). Error path emits cat_msg_ioerror with the
-        //   cat_stdin_path pseudo-path and sets had_error.
-        // ==============================================================
-      entry_stdin_loop:
-        // sys_read(0, cat_buf, 4096). SC+ ID 0.
-        xor rdi, rdi;                       // fd = stdin (0)
-        lea rsi, [rip + cat_buf];           // buf
-        mov rdx, 4096;                      // count
-        mov rax, 0;                         // SC+ ID 0 = sys_read
-        syscall;
-        // rax = n or 0 (EOF) or -errno.
-
-        cmp rax, 0;
-        je entry_done;                      // clean EOF
-        jl entry_stdin_err;                 // I/O error
-
-        // sys_write(1, cat_buf, n). SC+ ID 1.
-        mov rdx, rax;                       // count = n (before rax clobber)
-        mov rdi, 1;                         // fd = stdout
-        lea rsi, [rip + cat_buf];           // buf
-        mov rax, 1;                         // SC+ ID 1 = sys_write
-        syscall;
-
-        // ---- v1.2.1-A (cat#29): accumulate bytes actually written -------
-        cmp rax, 0;
-        jl entry_wsum_stdin_skip;
-        add rbp, rax;
-      entry_wsum_stdin_skip:
-
-        jmp entry_stdin_loop;
-
-      entry_stdin_err:
-        lea rdi, [rip + cat_stdin_path];    // rdi = "<stdin>"
-        lea rsi, [rip + cat_msg_ioerror];   // rsi = msg
-        mov rdx, 12;                        // rdx = msg_len
-        call entry_emit_diag;
-        mov rbx, 1;                         // had_error = 1
-        jmp entry_done;
-
-      entry_done:
-        // ---- v1.2.1-A (cat#29 / #27): best-effort semantic-pipe emission -
-        // Resolve the path to summarise: argc >= 2 -> argv[argc-1]
-        // (last file processed); argc < 2 -> the <stdin> pseudo-path.
-        cmp r13, 2;
-        jl entry_pipe_path_stdin;
-        mov r9, r13;
-        sub r9, 1;                          // r9 = argc - 1
-        mov r9, [r14 + r9*8];               // r9 = argv[argc - 1]
-        jmp entry_pipe_path_ready;
-      entry_pipe_path_stdin:
-        lea r9, [rip + cat_stdin_path];
-      entry_pipe_path_ready:
-        call schema_wire_register;          // refresh cat_schema_id (cat#27)
-        lea r10, [rip + cat_schema_id];
-        mov rax, [r10];                     // rax = cat_schema_id
-        mov rdi, rbp;                       // bytes_written (accumulated)
-        mov rsi, rax;                       // schema_id
-        mov rdx, r9;                        // path_ptr
-        call pipe_emit_send;                // sys_semantic_send, best-effort
-
-        // ---- Step 9: sys_exit(rbx). SC+ ID 60. Never returns. ----
-        // rbx carries the exit status: 0 iff every file/stdin read
-        // succeeded, 1 if any diagnostic fired (POSIX cat convention).
-        mov rdi, rbx;                       // status = had_error flag
-        mov rax, 60;                        // SC+ ID 60 = sys_exit
-        syscall;
-
-        // Unreachable. sys_exit does not return; defensive hlt in case
-        // the kernel ever regresses ID 60 (which would itself be a bug).
-        hlt
+      cat_main_file_next:
+        add r15, 1;
+        jmp cat_main_file_head;
+      cat_main_files_done:
+        mov rax, r13;
+        sub rax, 1;
+        mov r12, [r14 + rax*8];
+      cat_main_record:
+        call schema_wire_register;
+        mov rdi, [rip + entry_bytes_out];
+        mov rsi, [rip + cat_schema_id];
+        mov rdx, r12;
+        call pipe_emit_send;
+        mov rax, rbx;
+      cat_main_out:
+        add rsp, 8;
+        pop r15;
+        pop r14;
+        pop r13;
+        pop r12;
+        pop rbp;
+        pop rbx;
+        ret
       }
-    } @no_frame
+    }
 }
